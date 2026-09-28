@@ -7640,6 +7640,34 @@ mod tests {
     }
 
     #[test]
+    fn ree_delta_byte_array_preserves_large_shared_prefixes() {
+        let value_size = 64 * 1024;
+        let rows = 32;
+        let value = "x".repeat(value_size);
+        let values = StringArray::from(vec![value.as_str()]);
+        let ree: ArrayRef =
+            Arc::new(Int32RunArray::try_new(&Int32Array::from(vec![rows]), &values).unwrap());
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BYTE_ARRAY)
+            .set_data_page_size_limit(16 * 1024)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+
+        let pages = data_pages_for_column(ree.clone(), props.clone());
+        assert_eq!(pages.len(), 1);
+        let (size, num_values, encoding) = pages[0];
+        assert_eq!(num_values, rows as u32);
+        assert_eq!(encoding, Encoding::DELTA_BYTE_ARRAY);
+        assert!(
+            size < 2 * value_size,
+            "expected shared-prefix page under {} bytes, got {size}",
+            2 * value_size
+        );
+        assert_ree_matches_dense(ree, Some(props));
+    }
+
+    #[test]
     fn ree_cursor_tiles_do_not_reset_page_admission() {
         let rows = 20_000;
         let ree: ArrayRef = Arc::new(
