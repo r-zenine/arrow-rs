@@ -531,28 +531,35 @@ pub use lz4_codec::*;
 mod zstd_codec {
     use crate::compression::{Codec, ZstdLevel};
     use crate::errors::Result;
+    use std::cell::RefCell;
     use std::io::Cursor;
+
+    thread_local! {
+        // Codecs are created per column chunk, so per-instance contexts still pay one
+        // zstd context creation per chunk. Cache one context per thread instead: readers
+        // reuse a single decompression context across every chunk they touch, writers a
+        // single compression context per level. The context is taken out for the duration
+        // of a call, so nested codec calls on the same thread use a fresh context instead
+        // of aliasing a borrowed one, and is dropped after an error so the next call
+        // starts from a clean context rather than a poisoned one.
+        static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { RefCell::new(None) };
+        static COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+            const { RefCell::new(None) };
+    }
 
     /// Codec for Zstandard compression algorithm.
     ///
-    /// Uses `zstd::bulk` API with reusable compressor/decompressor contexts
-    /// to avoid the overhead of reinitializing contexts for each operation.
+    /// Uses `zstd::bulk` API with one reusable context per thread, shared across
+    /// codec instances, to avoid the overhead of reinitializing contexts per call.
     pub struct ZSTDCodec {
         level: ZstdLevel,
-        // Created on first use, because writers only compress and readers only
-        // decompress.
-        compressor: Option<zstd::bulk::Compressor<'static>>,
-        decompressor: Option<zstd::bulk::Decompressor<'static>>,
     }
 
     impl ZSTDCodec {
         /// Creates new Zstandard compression codec.
         pub(crate) fn new(level: ZstdLevel) -> Self {
-            Self {
-                level,
-                compressor: None,
-                decompressor: None,
-            }
+            Self { level }
         }
     }
 
@@ -577,12 +584,18 @@ mod zstd_codec {
 
             let mut cursor = Cursor::new(output_buf);
             cursor.set_position(offset as u64);
-            let len = self
-                .decompressor
-                .get_or_insert_with(|| {
-                    zstd::bulk::Decompressor::new().expect("can create zstd decompressor")
-                })
-                .decompress_to_buffer(input_buf, &mut cursor)?;
+            let len = DECOMPRESSOR.with(|cache| {
+                let mut cached = cache.borrow_mut();
+                let mut decompressor = match cached.take() {
+                    Some(decompressor) => decompressor,
+                    None => zstd::bulk::Decompressor::new()?,
+                };
+                let result = decompressor.decompress_to_buffer(input_buf, &mut cursor);
+                if result.is_ok() {
+                    *cached = Some(decompressor);
+                }
+                result
+            })?;
             Ok(len)
         }
 
@@ -591,15 +604,21 @@ mod zstd_codec {
             let len = zstd::zstd_safe::compress_bound(input_buf.len());
             output_buf.reserve(len);
 
+            let level = self.level.compression_level();
             let mut cursor = Cursor::new(output_buf);
             cursor.set_position(offset as u64);
-            let _written = self
-                .compressor
-                .get_or_insert_with(|| {
-                    zstd::bulk::Compressor::new(self.level.compression_level())
-                        .expect("valid zstd compression level")
-                })
-                .compress_to_buffer(input_buf, &mut cursor)?;
+            let _written = COMPRESSOR.with(|cache| {
+                let mut cached = cache.borrow_mut();
+                let mut compressor = match cached.take() {
+                    Some((cached_level, compressor)) if cached_level == level => compressor,
+                    _ => zstd::bulk::Compressor::new(level)?,
+                };
+                let result = compressor.compress_to_buffer(input_buf, &mut cursor);
+                if result.is_ok() {
+                    *cached = Some((level, compressor));
+                }
+                result
+            })?;
             Ok(())
         }
     }
@@ -976,6 +995,36 @@ mod tests {
             let level = ZstdLevel::try_new(level).unwrap();
             test_codec_with_size(CodecType::ZSTD(level));
             test_codec_without_size(CodecType::ZSTD(level));
+        }
+    }
+
+    #[test]
+    fn test_codec_zstd_recover_from_corrupt_input() {
+        // The zstd context is cached per thread, so a failed call must not poison
+        // the next codec instance that reuses the cached context.
+        let data = b"valid data";
+        let level = ZstdLevel::try_new(1).unwrap();
+        for _ in 0..3 {
+            let mut good = create_codec(CodecType::ZSTD(level), &CodecOptions::default())
+                .unwrap()
+                .unwrap();
+            let mut bad = create_codec(CodecType::ZSTD(level), &CodecOptions::default())
+                .unwrap()
+                .unwrap();
+            let mut compressed = Vec::new();
+            good.compress(data, &mut compressed).unwrap();
+
+            let mut decompressed = Vec::new();
+            assert!(
+                bad.decompress(&[0u8, 1, 2, 3], &mut decompressed, Some(data.len()))
+                    .is_err()
+            );
+            let mut recovered = Vec::new();
+            let size = good
+                .decompress(&compressed, &mut recovered, Some(data.len()))
+                .unwrap();
+            assert_eq!(size, data.len());
+            assert_eq!(&recovered[..size], data);
         }
     }
 
