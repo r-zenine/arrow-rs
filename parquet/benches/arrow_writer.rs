@@ -1,14 +1,33 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
-// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
 
 #[macro_use]
 extern crate criterion;
 
-// Use MIMALLOC_PURGE_DELAY=-1 to retain freed pages for reuse when comparing
-// benchmark execution orders. Set it before starting the benchmark executable.
+#[cfg(target_os = "linux")]
 #[global_allocator]
-static BENCH_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static BENCH_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+// tikv-jemallocator prefixes its symbols by default.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static JEMALLOC_CONF: &[u8] =
+    b"abort_conf:true,background_thread:false,narenas:1,dirty_decay_ms:-1,muzzy_decay_ms:-1\0";
 
 use arrow_array::builder::StringDictionaryBuilder;
 use criterion::{Bencher, Criterion, Throughput};
@@ -25,7 +44,7 @@ use arrow::datatypes::*;
 use arrow::util::bench_util::{create_f16_array, create_f32_array, create_f64_array};
 use arrow::util::test_util::seedable_rng;
 use arrow::{record_batch::RecordBatch, util::data_gen::*};
-use arrow_array::builder::{FixedSizeBinaryBuilder, Int32Builder, ListBuilder, StringBuilder};
+use arrow_array::builder::{FixedSizeBinaryBuilder, ListBuilder, StringBuilder};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray,
     Float64Array, Int8Array, Int32Array, Int64Array, LargeBinaryArray, ListArray,
@@ -765,17 +784,6 @@ fn create_string_bench_batch_non_null(
     )?)
 }
 
-fn create_empty_string_bench_batch(size: usize) -> Result<RecordBatch> {
-    let schema = Schema::new(vec![Field::new("_1", DataType::Utf8, false)]);
-    //  Gives an all-empty array a values buffer
-    //  without an allocation.
-    let array = StringArray::from_iter_values(std::iter::repeat_n("", size));
-    Ok(RecordBatch::try_new(
-        Arc::new(schema),
-        vec![Arc::new(array)],
-    )?)
-}
-
 fn create_bool_bench_batch(
     size: usize,
     null_density: f32,
@@ -968,52 +976,6 @@ fn create_list_struct_with_list_batch(size: usize, null_density: f32) -> Result<
             ])),
             true,
         ))),
-        true,
-    )];
-    let schema = Schema::new(fields);
-    Ok(create_random_batch(
-        Arc::new(schema),
-        size,
-        null_density,
-        0.75,
-    )?)
-}
-
-/// `List<Int32>` with 0..=9 elements per row, 10% null lists and 10% null
-/// elements: definition and repetition levels change every few values.
-fn create_short_list_bench_batch(size: usize) -> RecordBatch {
-    let mut rng = seedable_rng();
-    let mut builder = ListBuilder::new(Int32Builder::new());
-    for _ in 0..size {
-        if rng.random_range(0..10) == 0 {
-            builder.append_null();
-            continue;
-        }
-        for _ in 0..rng.random_range(0..=9) {
-            if rng.random_range(0..10) == 0 {
-                builder.values().append_null();
-            } else {
-                builder.values().append_value(rng.random_range(0..1000));
-            }
-        }
-        builder.append(true);
-    }
-    let array: ArrayRef = Arc::new(builder.finish());
-    RecordBatch::try_from_iter([("_1", array)]).unwrap()
-}
-
-fn create_map_bench_batch(size: usize, null_density: f32) -> Result<RecordBatch> {
-    let entries = Field::new(
-        "entries",
-        DataType::Struct(Fields::from(vec![
-            Field::new("keys", DataType::Utf8, false),
-            Field::new("values", DataType::Int32, true),
-        ])),
-        false,
-    );
-    let fields = vec![Field::new(
-        "_1",
-        DataType::Map(Arc::new(entries), false),
         true,
     )];
     let schema = Schema::new(fields);
@@ -1344,11 +1306,6 @@ fn create_batches() -> Vec<BatchBenchmark> {
         create_string_bench_batch_non_null(BATCH_SIZE, 0.25, 0.75).unwrap()
     );
 
-    push_batch!(
-        "string_empty",
-        create_empty_string_bench_batch(BATCH_SIZE).unwrap()
-    );
-
     // Run-end-encoded — high-cardinality / short-run regime (random runs).
     push_batch!(
         "string_ree",
@@ -1579,10 +1536,6 @@ fn create_batches() -> Vec<BatchBenchmark> {
         "list_struct_with_list",
         create_list_struct_with_list_batch(BATCH_SIZE, 0.25).unwrap()
     );
-
-    push_batch!("list_short", create_short_list_bench_batch(BATCH_SIZE));
-
-    push_batch!("map", create_map_bench_batch(BATCH_SIZE, 0.25).unwrap());
 
     push_batch!(
         "byte_array_sparse_99pct_null",

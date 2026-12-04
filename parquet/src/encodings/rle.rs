@@ -1,6 +1,19 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
-// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
 
 //! Rle/Bit-Packing Hybrid Encoding
 //! The grammar for this encoding looks like the following (copied verbatim
@@ -42,30 +55,6 @@ const BIT_PACK_GROUP_SIZE: usize = 8;
 
 /// Maximum groups of `BIT_PACK_GROUP_SIZE` values per bit-packed run. Current value is 64.
 const MAX_GROUPS_PER_BIT_PACKED_RUN: usize = 1 << 6;
-
-/// Maximum number of values in a single run. The
-/// [format spec](https://github.com/apache/parquet-format/blob/master/Encodings.md#run-length-encoding--bit-packing-hybrid-rle--3)
-/// requires run lengths to be in the range `[1, 2^31 - 1]`.
-const MAX_RUN_LEN: u64 = i32::MAX as u64;
-
-/// Returns the number of values in the run with the given header, or an error if it
-/// exceeds [`MAX_RUN_LEN`].
-#[inline]
-pub(crate) fn run_len(indicator_value: u64) -> Result<u32> {
-    let len = if indicator_value & 1 == 1 {
-        // A bit-packed header stores the number of groups of `BIT_PACK_GROUP_SIZE` values.
-        // Saturate so that a corrupt header which overflows is rejected below.
-        (indicator_value >> 1).saturating_mul(BIT_PACK_GROUP_SIZE as u64)
-    } else {
-        indicator_value >> 1
-    };
-    if len > MAX_RUN_LEN {
-        return Err(general_err!(
-            "Invalid or corrupted RLE run length {len}. Max allowed is {MAX_RUN_LEN}"
-        ));
-    }
-    Ok(len as u32)
-}
 
 /// A RLE/Bit-Packing hybrid encoder.
 // TODO: tracking memory usage
@@ -158,6 +147,50 @@ impl RleEncoder {
     pub fn extend_run(&mut self, count: usize) {
         debug_assert!(self.repeat_count >= BIT_PACK_GROUP_SIZE);
         self.repeat_count += count;
+    }
+
+    /// Encodes `count` consecutive copies of `value` as a single logical run.
+    ///
+    /// Equivalent to calling [`put`](Self::put) `count` times, but starts
+    /// group-aligned runs directly in RLE mode without staging their values.
+    /// Only partial or short groups use the scalar path, so a long run costs
+    /// O(1) rather than O(count). Used to emit run-end-encoded dictionary
+    /// indices without materializing one index per row.
+    #[inline]
+    pub fn put_run(&mut self, value: u64, mut count: usize) {
+        while count != 0 {
+            if self.is_accumulating_rle(value) {
+                self.extend_run(count);
+                return;
+            }
+
+            if count >= BIT_PACK_GROUP_SIZE
+                && self
+                    .pending_values
+                    .len()
+                    .is_multiple_of(BIT_PACK_GROUP_SIZE)
+            {
+                // The next complete group is uniform. Make the same decision
+                // as `put_batch`, without allocating a literal staging buffer.
+                if self.repeat_count >= BIT_PACK_GROUP_SIZE {
+                    debug_assert!(self.pending_values.is_empty());
+                    self.flush_rle_run();
+                } else {
+                    debug_assert_eq!(self.repeat_count, 0);
+                    if !self.pending_values.is_empty() {
+                        self.close_bit_packed_run();
+                    }
+                }
+                self.current_value = value;
+                self.repeat_count = count;
+                return;
+            }
+
+            // Complete a partial group or buffer a short tail, then reconsider
+            // the direct path at the next group boundary.
+            self.put(value);
+            count -= 1;
+        }
     }
 
     /// Encodes `value`, which must be representable with `bit_width` bits.
@@ -396,8 +429,8 @@ impl RleEncoder {
     }
 }
 
-/// Size, in number of `i32s` of buffer to use for RLE batch reading
-const RLE_DECODER_INDEX_BUFFER_SIZE: usize = 1024;
+/// Number of values buffered when batch-reading hybrid-encoded data.
+const RLE_DECODER_BATCH_SIZE: usize = 1024;
 
 /// A RLE/Bit-Packing hybrid decoder.
 pub struct RleDecoder {
@@ -408,7 +441,10 @@ pub struct RleDecoder {
     bit_reader: Option<BitReader>,
 
     // Buffer used when `bit_reader` is not `None`, for batch reading.
-    index_buf: Option<Box<[i32; RLE_DECODER_INDEX_BUFFER_SIZE]>>,
+    index_buf: Option<Box<[i32; RLE_DECODER_BATCH_SIZE]>>,
+
+    // Lazily allocated buffer for decoded bit-packed values.
+    bit_packed_values: Option<Box<[u64; RLE_DECODER_BATCH_SIZE]>>,
 
     // The remaining number of values in RLE for this run
     rle_left: u32,
@@ -418,6 +454,9 @@ pub struct RleDecoder {
 
     // The current value for the case of RLE mode
     current_value: Option<u64>,
+
+    // Whether a non-spec zero header was consumed as trailing padding.
+    zero_header_consumed: bool,
 }
 
 impl RleDecoder {
@@ -426,19 +465,31 @@ impl RleDecoder {
     /// Bit width must be between 0 and 64 (inclusive). Note that for dictionary indices
     /// specifically, the bit width cannot exceed [`MAX_RLE_DICTIONARY_BIT_WIDTH`] (32).
     pub fn new(bit_width: u8) -> Self {
-        debug_assert!(bit_width <= 64, "Bit width must be <= 64");
         RleDecoder {
             bit_width,
             rle_left: 0,
             bit_packed_left: 0,
             bit_reader: None,
             index_buf: None,
+            bit_packed_values: None,
             current_value: None,
+            zero_header_consumed: false,
         }
     }
 
     #[inline]
     pub fn set_data(&mut self, data: Bytes) -> Result<()> {
+        if self.bit_width > u64::BITS as u8 {
+            return Err(general_err!(
+                "parquet_data_error: RLE bit width {} exceeds 64",
+                self.bit_width
+            ));
+        }
+
+        self.rle_left = 0;
+        self.bit_packed_left = 0;
+        self.current_value = None;
+        self.zero_header_consumed = false;
         if let Some(ref mut bit_reader) = self.bit_reader {
             bit_reader.reset(data);
         } else {
@@ -527,6 +578,146 @@ impl RleDecoder {
         Ok(values_read)
     }
 
+    /// Decodes up to `max_values` and appends contiguous runs to `runs`.
+    ///
+    /// Native RLE runs are emitted without materializing their logical values. Bit-packed runs are
+    /// decoded through a bounded, lazily allocated scratch buffer. Runs appended by one call are
+    /// coalesced with each other, but never with entries already present in `runs`. On success, the
+    /// appended run lengths sum to the returned count; a count below `max_values` indicates EOF.
+    /// On error, `runs` is restored to its original length and the decoder must not be reused.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn read_runs_into(
+        &mut self,
+        max_values: usize,
+        runs: &mut Vec<(u64, usize)>,
+    ) -> Result<usize> {
+        let initial_runs = runs.len();
+        let result = self.read_runs_into_inner(max_values, runs, initial_runs);
+        if result.is_err() {
+            runs.truncate(initial_runs);
+        }
+        result
+    }
+
+    /// Finishes the current input after its exact logical value count has been decoded.
+    ///
+    /// The final bit-packed group may contain up to seven padding values. Their encoded bits must
+    /// be present unless `bit_width` is zero. Native RLE values, a complete additional bit-packed
+    /// group, a zero padding header, and any byte-aligned trailing data are rejected.
+    ///
+    /// The caller must separately verify that its preceding decode returned the expected logical
+    /// count. This method does not change output already appended by [`Self::read_runs_into`]. On
+    /// error, decoder state may have advanced and must be reset with [`Self::set_data`] before
+    /// reuse.
+    #[allow(dead_code)]
+    pub fn finish_page(&mut self) -> Result<()> {
+        if self.rle_left > 0 {
+            return Err(general_err!(
+                "parquet_data_error: {} RLE values remain after the logical page end",
+                self.rle_left
+            ));
+        }
+        if self.bit_packed_left >= BIT_PACK_GROUP_SIZE as u32 {
+            return Err(general_err!(
+                "parquet_data_error: {} bit-packed values remain after the logical page end",
+                self.bit_packed_left
+            ));
+        }
+        if self.zero_header_consumed {
+            return Err(general_err!(
+                "parquet_data_error: zero run header remains after the logical page end"
+            ));
+        }
+
+        let bit_reader = self
+            .bit_reader
+            .as_mut()
+            .ok_or_else(|| general_err!("bit_reader should be set"))?;
+        let padding_values = self.bit_packed_left as usize;
+        if padding_values > 0 && self.bit_width > 0 {
+            let skipped = bit_reader.skip(padding_values, self.bit_width as usize);
+            self.bit_packed_left -= skipped as u32;
+            if skipped != padding_values {
+                return Err(eof_err!(
+                    "not enough data for {} final bit-packed padding values",
+                    padding_values - skipped
+                ));
+            }
+        }
+        self.bit_packed_left = 0;
+
+        let trailing_bytes = bit_reader.remaining_aligned_bytes();
+        if trailing_bytes > 0 {
+            return Err(general_err!(
+                "parquet_data_error: {} trailing bytes remain after the logical page end",
+                trailing_bytes
+            ));
+        }
+        self.current_value = None;
+        Ok(())
+    }
+
+    fn read_runs_into_inner(
+        &mut self,
+        max_values: usize,
+        runs: &mut Vec<(u64, usize)>,
+        initial_runs: usize,
+    ) -> Result<usize> {
+        let mut values_read = 0;
+
+        while values_read < max_values {
+            if self.rle_left > 0 {
+                let run_length = (max_values - values_read).min(self.rle_left as usize);
+                let value = self
+                    .current_value
+                    .ok_or_else(|| general_err!("current_value should be Some"))?;
+                accumulate_run(runs, initial_runs, value, run_length);
+                self.rle_left -= run_length as u32;
+                values_read += run_length;
+                continue;
+            }
+
+            if self.bit_packed_left > 0 {
+                if self.bit_width == 0 {
+                    let run_length = (max_values - values_read).min(self.bit_packed_left as usize);
+                    accumulate_run(runs, initial_runs, 0, run_length);
+                    self.bit_packed_left -= run_length as u32;
+                    values_read += run_length;
+                    continue;
+                }
+
+                let requested = (max_values - values_read)
+                    .min(self.bit_packed_left as usize)
+                    .min(RLE_DECODER_BATCH_SIZE);
+                let bit_packed_values = self
+                    .bit_packed_values
+                    .get_or_insert_with(|| Box::new([0_u64; RLE_DECODER_BATCH_SIZE]));
+                let bit_reader = self
+                    .bit_reader
+                    .as_mut()
+                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
+                let decoded = bit_reader
+                    .get_batch::<u64>(&mut bit_packed_values[..requested], self.bit_width as usize);
+                if decoded == 0 {
+                    self.bit_packed_left = 0;
+                    continue;
+                }
+                for &value in &bit_packed_values[..decoded] {
+                    accumulate_run(runs, initial_runs, value, 1);
+                }
+                self.bit_packed_left -= decoded as u32;
+                values_read += decoded;
+                continue;
+            }
+
+            if !self.reload()? {
+                break;
+            }
+        }
+        Ok(values_read)
+    }
+
     #[inline(never)]
     pub fn skip(&mut self, num_values: usize) -> Result<usize> {
         let mut values_skipped = 0;
@@ -557,46 +748,6 @@ impl RleDecoder {
         }
 
         Ok(values_skipped)
-    }
-
-    /// Skips up to `num_values`, returning the number equal to `value` and the
-    /// number skipped. Counts RLE runs directly, one-bit runs with popcount, and
-    /// wider packed values with the existing unpacker and bounded scratch space.
-    pub(crate) fn skip_and_count<T: BitPacking + Copy + PartialEq>(
-        &mut self,
-        num_values: usize,
-        value: T,
-    ) -> Result<(usize, usize)> {
-        let mut matching = 0;
-        let mut skipped = 0;
-        while skipped < num_values {
-            if self.rle_left > 0 {
-                let count = (num_values - skipped).min(self.rle_left as usize);
-                if T::from_u64(self.current_value.unwrap()) == value {
-                    matching += count;
-                }
-                self.rle_left -= count as u32;
-                skipped += count;
-            } else if self.bit_packed_left > 0 {
-                let count = (num_values - skipped).min(self.bit_packed_left as usize);
-                let reader = self
-                    .bit_reader
-                    .as_mut()
-                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
-                let (matches, read) = reader.skip_and_count(count, self.bit_width as usize, value);
-                matching += matches;
-                if read == 0 {
-                    // Match get_batch's handling of truncated final packed runs.
-                    self.bit_packed_left = 0;
-                    continue;
-                }
-                self.bit_packed_left -= read as u32;
-                skipped += read;
-            } else if !self.reload()? {
-                break;
-            }
-        }
-        Ok((matching, skipped))
     }
 
     #[inline(never)]
@@ -716,35 +867,91 @@ impl RleDecoder {
             .as_mut()
             .ok_or_else(|| general_err!("bit_reader should be set"))?;
 
-        if let Some(indicator_value) = bit_reader.get_vlq_int() {
+        if let Some(indicator_value) = read_run_header(bit_reader)? {
             // fastparquet adds padding to the end of pages. This is not spec-compliant
             // but is handled by the C++ implementation
             // <https://github.com/apache/arrow/blob/8074496cb41bc8ec8fe9fc814ca5576d89a6eb94/cpp/src/arrow/util/rle_encoding.h#L653>
             if indicator_value == 0 {
+                self.zero_header_consumed = true;
                 return Ok(false);
             }
-            let num_values = run_len(indicator_value as u64)?;
             if indicator_value & 1 == 1 {
-                self.bit_packed_left = num_values;
-            } else {
-                self.rle_left = num_values;
-                let value_width = bit_util::ceil(self.bit_width as usize, u8::BITS as usize);
-                let value = bit_reader.get_aligned::<u64>(value_width).ok_or_else(|| {
-                    general_err!("parquet_data_error: not enough data for RLE decoding")
-                })?;
-                if self.bit_width < u64::BITS as u8 && value >= (1_u64 << self.bit_width) {
+                let group_count = indicator_value >> 1;
+                if group_count == 0 {
                     return Err(general_err!(
-                        "Invalid or corrupted RLE value {value} exceeds bit width {}",
-                        self.bit_width
+                        "parquet_data_error: bit-packed run has zero groups"
                     ));
                 }
-                self.current_value = Some(value);
+                self.bit_packed_left = group_count
+                    .checked_mul(BIT_PACK_GROUP_SIZE as u64)
+                    .and_then(|value_count| u32::try_from(value_count).ok())
+                    .ok_or_else(|| {
+                        general_err!("parquet_data_error: bit-packed run length overflows u32")
+                    })?;
+            } else {
+                self.rle_left = u32::try_from(indicator_value >> 1).map_err(|_| {
+                    general_err!("parquet_data_error: RLE run length overflows u32")
+                })?;
+                let value_width = bit_util::ceil(self.bit_width as usize, u8::BITS as usize);
+                self.current_value = bit_reader.get_aligned::<u64>(value_width);
+                self.current_value.ok_or_else(|| {
+                    general_err!("parquet_data_error: not enough data for RLE decoding")
+                })?;
             }
             Ok(true)
         } else {
             Ok(false)
         }
     }
+}
+
+fn read_run_header(bit_reader: &mut BitReader) -> Result<Option<u64>> {
+    let mut value = 0_u64;
+
+    for byte_index in 0..bit_util::MAX_VLQ_BYTE_LEN {
+        let byte = match bit_reader.get_aligned::<u8>(1) {
+            Some(byte) => byte,
+            None if byte_index == 0 => return Ok(None),
+            None => {
+                return Err(eof_err!(
+                    "unexpected end of file while decoding RLE run header"
+                ));
+            }
+        };
+
+        if byte_index == bit_util::MAX_VLQ_BYTE_LEN - 1 && byte & 0x7e != 0 {
+            return Err(general_err!(
+                "parquet_data_error: RLE run header overflows u64"
+            ));
+        }
+        value |= u64::from(byte & 0x7f) << (byte_index * 7);
+
+        if byte & 0x80 == 0 {
+            return Ok(Some(value));
+        }
+    }
+
+    Err(general_err!(
+        "parquet_data_error: RLE run header exceeds {} bytes",
+        bit_util::MAX_VLQ_BYTE_LEN
+    ))
+}
+
+#[allow(dead_code)]
+fn accumulate_run(
+    runs: &mut Vec<(u64, usize)>,
+    initial_runs: usize,
+    value: u64,
+    run_length: usize,
+) {
+    if runs.len() > initial_runs
+        && let Some((last_value, last_length)) = runs.last_mut()
+        && *last_value == value
+    {
+        *last_length += run_length;
+        return;
+    }
+    runs.push((value, run_length));
 }
 
 #[cfg(test)]
@@ -771,6 +978,352 @@ mod tests {
     }
 
     #[test]
+    fn test_read_runs_coalesces_hybrid_encoding() {
+        let logical_values = [0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+        let mut encoder = RleEncoder::new(3, 256);
+        for value in logical_values {
+            encoder.put(value);
+        }
+
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+        let mut runs = Vec::new();
+        let decoded = decoder
+            .read_runs_into(logical_values.len(), &mut runs)
+            .unwrap();
+
+        assert_eq!(decoded, logical_values.len());
+        assert!(decoder.bit_packed_values.is_some());
+        assert_eq!(
+            runs,
+            vec![
+                (0, 1),
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (4, 1),
+                (5, 1),
+                (6, 1),
+                (7, 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_runs_bounds_and_resumes_a_run() {
+        let mut encoder = RleEncoder::new(3, 256);
+        encoder.put_run(5, 20);
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+
+        let mut first = Vec::new();
+        let first_count = decoder.read_runs_into(7, &mut first).unwrap();
+        let mut second = Vec::new();
+        let second_count = decoder.read_runs_into(13, &mut second).unwrap();
+
+        assert_eq!(first_count, 7);
+        assert_eq!(first, vec![(5, 7)]);
+        assert_eq!(second_count, 13);
+        assert_eq!(second, vec![(5, 13)]);
+    }
+
+    #[test]
+    fn test_read_runs_keeps_long_runs_physical() {
+        for logical_length in [4_096, 1_000_000] {
+            let mut encoder = RleEncoder::new(2, 16);
+            encoder.put_run(3, logical_length);
+            let encoded = encoder.consume();
+            assert!(encoded.len() < 16);
+
+            let mut decoder = RleDecoder::new(2);
+            decoder.set_data(Bytes::from(encoded)).unwrap();
+            let mut runs = Vec::new();
+            let decoded = decoder.read_runs_into(logical_length, &mut runs).unwrap();
+
+            assert_eq!(decoded, logical_length);
+            assert_eq!(runs, vec![(3, logical_length)]);
+            assert!(decoder.bit_packed_values.is_none());
+        }
+    }
+
+    #[test]
+    fn test_read_runs_does_not_coalesce_with_existing_output() {
+        let mut encoder = RleEncoder::new(3, 64);
+        encoder.put_run(5, 20);
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+        let mut runs = vec![(5, 99)];
+
+        let decoded = decoder.read_runs_into(20, &mut runs).unwrap();
+
+        assert_eq!(decoded, 20);
+        assert_eq!(runs, vec![(5, 99), (5, 20)]);
+    }
+
+    #[test]
+    fn test_read_runs_rolls_back_output_on_malformed_tail() {
+        let mut encoder = RleEncoder::new(3, 64);
+        encoder.put_run(5, 4);
+        let mut encoded = encoder.consume();
+        encoded.push(2);
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoded)).unwrap();
+        let mut runs = vec![(1, 2)];
+
+        assert!(decoder.read_runs_into(5, &mut runs).is_err());
+        assert_eq!(runs, vec![(1, 2)]);
+    }
+
+    #[test]
+    fn test_read_runs_crosses_bit_packed_scratch_boundary() {
+        let logical_values: Vec<u64> = (0..2_057).map(|index| (index % 7) as u64).collect();
+        let mut encoder = RleEncoder::new(3, 4_096);
+        for &value in &logical_values {
+            encoder.put(value);
+        }
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+        let mut runs = Vec::new();
+
+        let decoded = decoder
+            .read_runs_into(logical_values.len(), &mut runs)
+            .unwrap();
+        let expanded: Vec<u64> = runs
+            .iter()
+            .flat_map(|&(value, length)| std::iter::repeat_n(value, length))
+            .collect();
+
+        assert_eq!(decoded, logical_values.len());
+        assert_eq!(expanded, logical_values);
+    }
+
+    #[test]
+    fn test_read_runs_reports_truncated_bit_packed_count() {
+        let mut decoder = RleDecoder::new(8);
+        let mut data = vec![5]; // Two bit-packed groups declare sixteen values.
+        data.extend(0_u8..10);
+        decoder.set_data(Bytes::from(data)).unwrap();
+        let mut runs = Vec::new();
+
+        let decoded = decoder.read_runs_into(16, &mut runs).unwrap();
+
+        assert_eq!(decoded, 10);
+        assert_eq!(runs.iter().map(|(_, length)| length).sum::<usize>(), 10);
+    }
+
+    #[test]
+    fn test_set_data_replaces_partially_read_bit_packed_data() {
+        let mut bit_packed = RleEncoder::new(3, 16);
+        for value in [1, 2, 3] {
+            bit_packed.put(value);
+        }
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(bit_packed.consume())).unwrap();
+        let mut initial_runs = Vec::new();
+        assert_eq!(decoder.read_runs_into(3, &mut initial_runs).unwrap(), 3);
+        assert_eq!(decoder.bit_packed_left, 5);
+
+        let mut rle = RleEncoder::new(3, 16);
+        rle.put_run(5, 9);
+        rle.put_run(6, 9);
+        decoder.set_data(Bytes::from(rle.consume())).unwrap();
+        let mut replacement_runs = Vec::new();
+
+        let decoded = decoder.read_runs_into(18, &mut replacement_runs).unwrap();
+
+        assert_eq!(decoded, 18);
+        assert_eq!(replacement_runs, vec![(5, 9), (6, 9)]);
+    }
+
+    #[test]
+    fn test_read_runs_keeps_large_zero_width_bit_packed_runs_physical() {
+        const VALUES_PER_RUN: u64 = 1_000_000;
+        let header = encode_run_header((VALUES_PER_RUN / BIT_PACK_GROUP_SIZE as u64) << 1 | 1);
+        let mut data = header.clone();
+        data.extend_from_slice(&header);
+        let mut decoder = RleDecoder::new(0);
+        decoder.set_data(Bytes::from(data)).unwrap();
+        let mut runs = Vec::new();
+
+        let decoded = decoder
+            .read_runs_into((VALUES_PER_RUN * 2) as usize, &mut runs)
+            .unwrap();
+
+        assert_eq!(decoded, (VALUES_PER_RUN * 2) as usize);
+        assert_eq!(runs, vec![(0, (VALUES_PER_RUN * 2) as usize)]);
+        assert!(decoder.bit_packed_values.is_none());
+    }
+
+    #[test]
+    fn test_finish_page_accepts_final_bit_packed_padding() {
+        let mut encoder = RleEncoder::new(3, 16);
+        for value in [1, 2, 3] {
+            encoder.put(value);
+        }
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(decoder.read_runs_into(3, &mut runs).unwrap(), 3);
+        assert_eq!(decoder.bit_packed_left, 5);
+        assert!(decoder.finish_page().is_ok());
+    }
+
+    #[test]
+    fn test_finish_page_rejects_missing_bit_packed_padding() {
+        let mut decoder = RleDecoder::new(2);
+        decoder.set_data(Bytes::from_static(&[3, 0])).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(decoder.read_runs_into(4, &mut runs).unwrap(), 4);
+        assert!(decoder.finish_page().is_err());
+    }
+
+    #[test]
+    fn test_finish_page_rejects_leftover_rle_values() {
+        let mut encoder = RleEncoder::new(3, 16);
+        encoder.put_run(5, 9);
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(decoder.read_runs_into(8, &mut runs).unwrap(), 8);
+        assert!(decoder.finish_page().is_err());
+    }
+
+    #[test]
+    fn test_finish_page_accepts_exact_rle_run() {
+        let mut encoder = RleEncoder::new(3, 16);
+        encoder.put_run(5, 9);
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(decoder.read_runs_into(9, &mut runs).unwrap(), 9);
+        assert!(decoder.finish_page().is_ok());
+    }
+
+    #[test]
+    fn test_finish_page_rejects_trailing_rle_run() {
+        let mut encoder = RleEncoder::new(3, 16);
+        encoder.put_run(5, 8);
+        encoder.put_run(6, 8);
+        let mut decoder = RleDecoder::new(3);
+        decoder.set_data(Bytes::from(encoder.consume())).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(decoder.read_runs_into(8, &mut runs).unwrap(), 8);
+        assert!(decoder.finish_page().is_err());
+    }
+
+    #[test]
+    fn test_finish_page_rejects_extra_bit_packed_group() {
+        let mut decoder = RleDecoder::new(1);
+        decoder.set_data(Bytes::from_static(&[5, 0, 0])).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(decoder.read_runs_into(8, &mut runs).unwrap(), 8);
+        assert!(decoder.finish_page().is_err());
+    }
+
+    #[test]
+    fn test_finish_page_rejects_overlong_trailing_header() {
+        let mut data = vec![2, 0];
+        data.extend_from_slice(&[0x80; bit_util::MAX_VLQ_BYTE_LEN + 1]);
+        let mut decoder = RleDecoder::new(1);
+        decoder.set_data(Bytes::from(data)).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(decoder.read_runs_into(1, &mut runs).unwrap(), 1);
+        assert!(decoder.finish_page().is_err());
+    }
+
+    #[test]
+    fn test_finish_page_accepts_zero_width_padding_without_materializing() {
+        const DECLARED_VALUES: u64 = 1_000_000;
+        const LOGICAL_VALUES: usize = DECLARED_VALUES as usize - 5;
+        let header = encode_run_header((DECLARED_VALUES / BIT_PACK_GROUP_SIZE as u64) << 1 | 1);
+        let mut decoder = RleDecoder::new(0);
+        decoder.set_data(Bytes::from(header)).unwrap();
+        let mut runs = Vec::new();
+
+        assert_eq!(
+            decoder.read_runs_into(LOGICAL_VALUES, &mut runs).unwrap(),
+            LOGICAL_VALUES
+        );
+        assert!(decoder.finish_page().is_ok());
+        assert_eq!(runs, vec![(0, LOGICAL_VALUES)]);
+        assert!(decoder.bit_packed_values.is_none());
+    }
+
+    #[test]
+    fn test_finish_page_requires_empty_data_for_zero_logical_values() {
+        let mut empty_decoder = RleDecoder::new(0);
+        empty_decoder.set_data(Bytes::new()).unwrap();
+        assert!(empty_decoder.finish_page().is_ok());
+
+        let mut padded_decoder = RleDecoder::new(0);
+        padded_decoder.set_data(Bytes::from_static(&[0])).unwrap();
+        assert!(padded_decoder.finish_page().is_err());
+    }
+
+    #[test]
+    fn test_set_data_rejects_invalid_bit_width_for_rle_run() {
+        let mut data = vec![2];
+        data.extend_from_slice(&[0; 9]);
+        let mut decoder = RleDecoder::new(65);
+
+        assert!(decoder.set_data(Bytes::from(data)).is_err());
+    }
+
+    #[test]
+    fn test_set_data_rejects_invalid_bit_width_for_bit_packed_run() {
+        let mut decoder = RleDecoder::new(65);
+
+        assert!(decoder.set_data(Bytes::from_static(&[3])).is_err());
+    }
+
+    #[test]
+    fn test_read_runs_rejects_overlong_run_header() {
+        assert_malformed_run_header(&[0x80; bit_util::MAX_VLQ_BYTE_LEN + 1]);
+    }
+
+    #[test]
+    fn test_read_runs_rejects_rle_run_length_overflow() {
+        let header = encode_run_header((u64::from(u32::MAX) + 1) << 1);
+        assert_malformed_run_header(&header);
+    }
+
+    #[test]
+    fn test_read_runs_rejects_bit_packed_run_length_overflow() {
+        let overflowing_group_count = u64::from(u32::MAX) / BIT_PACK_GROUP_SIZE as u64 + 1;
+        let header = encode_run_header((overflowing_group_count << 1) | 1);
+        assert_malformed_run_header(&header);
+    }
+
+    #[test]
+    fn test_read_runs_rejects_zero_group_bit_packed_run() {
+        assert_malformed_run_header(&[1]);
+    }
+
+    fn assert_malformed_run_header(header: &[u8]) {
+        let mut data = vec![2, 0];
+        data.extend_from_slice(header);
+        let mut decoder = RleDecoder::new(1);
+        decoder.set_data(Bytes::from(data)).unwrap();
+        let mut runs = vec![(7, 1)];
+
+        assert!(decoder.read_runs_into(2, &mut runs).is_err());
+        assert_eq!(runs, vec![(7, 1)]);
+    }
+
+    fn encode_run_header(value: u64) -> Vec<u8> {
+        let mut writer = BitWriter::new(bit_util::MAX_VLQ_BYTE_LEN);
+        writer.put_vlq_int(value);
+        writer.consume()
+    }
+
+    #[test]
     fn test_rle_skip_int32() {
         // Test data: 0-7 with bit width 3
         // 00000011 10001000 11000110 11111010
@@ -787,104 +1340,6 @@ mod tests {
             .expect("getting remaining");
         assert_eq!(remaining, 6);
         assert_eq!(buffer, expected);
-    }
-
-    #[test]
-    fn test_skip_and_count() {
-        for width in [0, 1, 2, 15, 64] {
-            let max = if width == 64 {
-                u64::MAX
-            } else {
-                (1_u64 << width) - 1
-            };
-            let values: Vec<u64> = std::iter::repeat_n(0, 1024)
-                .chain((0..128).map(|i| i & max))
-                .chain(std::iter::repeat_n(max, 2056))
-                .collect();
-            let mut encoder = RleEncoder::new(width, 1024);
-            for &value in &values {
-                encoder.put(value);
-            }
-            let data = Bytes::from(encoder.consume());
-            for value in [0, max] {
-                for prefix in [0, 1, 1023, 1024, 1027, 1152] {
-                    for requested in [0, 1, 7, 1024, usize::MAX] {
-                        let mut decoder = RleDecoder::new(width);
-                        decoder.set_data(data.clone()).unwrap();
-                        let mut read = vec![0; prefix];
-                        assert_eq!(decoder.get_batch(&mut read).unwrap(), prefix);
-                        assert_eq!(read, values[..prefix]);
-                        let skipped = requested.min(values.len() - prefix);
-                        let count = values[prefix..prefix + skipped]
-                            .iter()
-                            .filter(|&&v| v == value)
-                            .count();
-                        assert_eq!(
-                            decoder.skip_and_count(requested, value).unwrap(),
-                            (count, skipped),
-                            "width={width}, value={value}, prefix={prefix}, requested={requested}"
-                        );
-                        let mut rest = vec![0; values.len() - prefix - skipped];
-                        assert_eq!(decoder.get_batch(&mut rest).unwrap(), rest.len());
-                        assert_eq!(rest, values[prefix + skipped..]);
-                        assert_eq!(decoder.skip_and_count(1, value).unwrap(), (0, 0));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_skip_and_count_signed() {
-        let data = Bytes::from_static(&[3, 255, 0, 128, 255, 1, 2, 254, 255]);
-        let mut decoder = RleDecoder::new(8);
-        decoder.set_data(data.clone()).unwrap();
-        assert_eq!(decoder.skip_and_count(8, -1_i8).unwrap(), (3, 8));
-        decoder.set_data(data.clone()).unwrap();
-        assert_eq!(decoder.skip_and_count(8, -1_i16).unwrap(), (0, 8));
-        decoder.set_data(data).unwrap();
-        assert_eq!(decoder.skip_and_count(8, 511_i16).unwrap(), (0, 8));
-    }
-
-    #[test]
-    fn test_skip_and_count_truncated() {
-        for width in [1, 8] {
-            // Header declares 24 values, but the final packed run is truncated.
-            let mut data = vec![7];
-            data.extend(std::iter::repeat_n(0xff, if width == 1 { 2 } else { 20 }));
-            let mut decoder = RleDecoder::new(width);
-            decoder.set_data(data.into()).unwrap();
-            let count = if width == 1 { 16 } else { 20 };
-            assert_eq!(
-                decoder
-                    .skip_and_count(usize::MAX, (1_u64 << width) - 1)
-                    .unwrap(),
-                (count, count)
-            );
-            assert_eq!(decoder.skip_and_count(1, 0_u64).unwrap(), (0, 0));
-        }
-        let mut decoder = RleDecoder::new(1);
-        // A valid two-value run followed by a missing RLE value.
-        decoder.set_data(Bytes::from_static(&[4, 1, 4])).unwrap();
-        assert!(decoder.skip_and_count(3, 1_u64).is_err());
-        decoder.set_data(Bytes::from_static(&[4, 1, 4])).unwrap();
-        assert_eq!(decoder.skip_and_count(2, 1_u64).unwrap(), (2, 2));
-        assert!(decoder.skip_and_count(1, 1_u64).is_err());
-    }
-
-    #[test]
-    fn test_skip_and_count_long_run() {
-        let mut writer = BitWriter::new(8);
-        writer.put_vlq_int(MAX_RUN_LEN << 1);
-        writer.put_aligned(1_u8, 1);
-        let mut decoder = RleDecoder::new(1);
-        decoder.set_data(writer.consume().into()).unwrap();
-        // Must not expand this run or allocate scratch space proportional to it.
-        assert_eq!(
-            decoder.skip_and_count(usize::MAX, 1_u64).unwrap(),
-            (MAX_RUN_LEN as usize, MAX_RUN_LEN as usize)
-        );
-        assert_eq!(decoder.skip_and_count(1, 1_u64).unwrap(), (0, 0));
     }
 
     #[test]
@@ -1352,6 +1807,131 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "arrow")]
+    fn test_put_run_matches_individual_puts() {
+        let bit_width = 3;
+        // Mixed runs: length 1, below the RLE boundary, and well past it.
+        let runs: &[(u64, usize)] = &[(1, 1), (2, 5), (3, 100), (1, 8), (4, 3), (2, 1), (5, 250)];
+
+        // Reference: expand each run into individual `put`s.
+        let mut reference = RleEncoder::new(bit_width, 256);
+        for &(v, n) in runs {
+            for _ in 0..n {
+                reference.put(v);
+            }
+        }
+        let reference = reference.consume();
+
+        // Under test: one `put_run` per run — must produce byte-identical output.
+        let mut run_encoded = RleEncoder::new(bit_width, 256);
+        for &(v, n) in runs {
+            run_encoded.put_run(v, n);
+        }
+        let run_encoded = run_encoded.consume();
+        assert_eq!(run_encoded, reference, "put_run must match individual puts");
+
+        // `put_run(_, 0)` is a no-op.
+        let mut a = RleEncoder::new(bit_width, 64);
+        a.put(7);
+        let mut b = RleEncoder::new(bit_width, 64);
+        b.put(7);
+        b.put_run(3, 0);
+        assert_eq!(a.consume(), b.consume());
+    }
+
+    #[test]
+    fn test_put_run_without_literal_allocation() {
+        for (bit_width, value) in [
+            (0, 0),
+            (1, 1),
+            (3, 5),
+            (32, u64::from(u32::MAX)),
+            (64, u64::MAX),
+        ] {
+            for count in [8, 9, 128, 8192] {
+                let mut reference = RleEncoder::new(bit_width, 64);
+                let mut encoded = RleEncoder::new(bit_width, 64);
+                let other = if bit_width == 0 { 0 } else { value ^ 1 };
+                // Start, ignore a zero count with another value, extend with
+                // short counts, and switch to a different long run.
+                for (value, count) in [
+                    (value, count),
+                    (other, 0),
+                    (value, 1),
+                    (value, 7),
+                    (other, 8),
+                ] {
+                    for _ in 0..count {
+                        reference.put(value);
+                    }
+                    encoded.put_run(value, count);
+                    assert!(encoded.pending_values.is_empty());
+                    assert_eq!(encoded.pending_values.capacity(), 0);
+                }
+                // Flushing must also leave the next counted run on the direct path.
+                reference.flush();
+                encoded.flush();
+                for _ in 0..8 {
+                    reference.put(value);
+                }
+                encoded.put_run(value, 8);
+                assert_eq!(encoded.pending_values.capacity(), 0);
+                assert_eq!(encoded.consume(), reference.consume());
+            }
+        }
+    }
+
+    #[test]
+    fn test_put_run_literal_boundaries() {
+        // Cover partial groups, aligned pending literals, and the maximum
+        // literal-run boundary (504 values), with scalar and batched prefixes.
+        for prefix_len in (0_usize..17).chain([495, 496, 503, 504, 505, 511, 512]) {
+            let prefix: Vec<u64> = (0..prefix_len).map(|i| (i % 7) as u64).collect();
+            for count in [0, 1, 7, 8, 9, 15, 16, 17, 511] {
+                for value in [0, 2, 5] {
+                    for batch_prefix in [false, true] {
+                        let mut encoded = RleEncoder::new(3, 1024);
+                        if batch_prefix {
+                            encoded.put_batch(&prefix);
+                        } else {
+                            for &value in &prefix {
+                                encoded.put(value);
+                            }
+                        }
+                        let literal_capacity = encoded.pending_values.capacity();
+                        encoded.put_run(value, count);
+                        if prefix_len.is_multiple_of(BIT_PACK_GROUP_SIZE)
+                            && count >= BIT_PACK_GROUP_SIZE
+                        {
+                            assert!(encoded.is_accumulating_rle(value));
+                            assert_eq!(encoded.pending_values.capacity(), literal_capacity);
+                        }
+                        let suffix = [7, 3, 3, 0, 1, 2, 2, 2, 4];
+                        encoded.put_batch(&suffix);
+                        encoded.put_run(6, 9);
+
+                        let mut reference = RleEncoder::new(3, 1024);
+                        for value in prefix
+                            .iter()
+                            .copied()
+                            .chain(std::iter::repeat_n(value, count))
+                            .chain(suffix)
+                            .chain(std::iter::repeat_n(6, 9))
+                        {
+                            reference.put(value);
+                        }
+                        assert_eq!(
+                            encoded.consume(),
+                            reference.consume(),
+                            "prefix_len={prefix_len}, count={count}, value={value}, batch_prefix={batch_prefix}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_long_run() {
         // This writer does not write runs longer than 504 values as this allows
         // encoding the run header as a single byte
@@ -1387,38 +1967,6 @@ mod tests {
             .unwrap();
         assert_eq!(r, num_values);
         assert_eq!(vec![23; num_values], decoded);
-    }
-
-    #[test]
-    fn test_run_len_limit() {
-        let set_data = |indicator_value: u64| {
-            let mut writer = BitWriter::new(16);
-            writer.put_vlq_int(indicator_value);
-            writer.put_aligned(1_u8, 1); // repeated value of an RLE run
-            RleDecoder::new(1).set_data(writer.consume().into())
-        };
-        let max_groups = MAX_RUN_LEN / BIT_PACK_GROUP_SIZE as u64;
-
-        // The longest runs allowed by the spec
-        set_data(MAX_RUN_LEN << 1).unwrap();
-        set_data((max_groups << 1) | 1).unwrap();
-
-        for (indicator_value, expected_len) in [
-            ((MAX_RUN_LEN + 1) << 1, "2147483648"),
-            (((max_groups + 1) << 1) | 1, "2147483648"),
-            // Overflows `i64` when converted to a number of values
-            ((1 << 61) | 1, "9223372036854775808"),
-            // Negative when decoded as `i64`
-            (0xa4ff_ffff_ffff_ffff, "18446744073709551615"),
-        ] {
-            let err = set_data(indicator_value).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!(
-                    "Parquet error: Invalid or corrupted RLE run length {expected_len}. Max allowed is 2147483647"
-                )
-            );
-        }
     }
 
     #[test]

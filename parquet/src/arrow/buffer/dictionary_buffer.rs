@@ -9,8 +9,8 @@ use ahash::RandomState;
 use arrow_array::{Array, DictionaryArray, PrimitiveArray, downcast_integer};
 use arrow_array::{
     ArrayRef, FixedSizeBinaryArray, GenericBinaryArray, OffsetSizeTrait,
-    builder::FixedSizeBinaryDictionaryBuilder,
-    cast::AsArray,
+    ArrayRef, FixedSizeBinaryArray, GenericBinaryArray, OffsetSizeTrait,
+    builder::FixedSizeBinaryDictionaryBuilder, cast::AsArray, make_array,
     types::{
         ArrowDictionaryKeyType, ArrowPrimitiveType, Int8Type, Int16Type, Int32Type, Int64Type,
         UInt8Type, UInt16Type, UInt32Type, UInt64Type,

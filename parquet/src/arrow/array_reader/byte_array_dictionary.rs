@@ -1,6 +1,19 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
-// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
 
 use std::any::Any;
 use std::marker::PhantomData;
@@ -8,8 +21,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, LargeStringArray, OffsetSizeTrait, StringArray,
-    StringViewArray, new_empty_array,
+    Array, ArrayRef, BinaryViewArray, OffsetSizeTrait, StringViewArray, new_empty_array,
 };
 use arrow_buffer::{ArrowNativeType, MutableBuffer};
 use arrow_schema::DataType as ArrowType;
@@ -23,7 +35,7 @@ use crate::arrow::record_reader::GenericRecordReader;
 use crate::arrow::schema::parquet_to_arrow_field;
 use crate::basic::{ConvertedType, Encoding, Type};
 use crate::column::page::PageIterator;
-use crate::column::reader::decoder::{ColumnValueDecoder, normalize_fixed_len_byte_array_payload};
+use crate::column::reader::decoder::{ColumnValueDecoder, validate_fixed_len_byte_array_payload};
 use crate::encodings::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder};
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
@@ -39,13 +51,12 @@ macro_rules! make_reader {
         match ($k, $v) {
             $(
                 ($key_arrow, $value_arrow) => {
-                    let buffer_value_type = byte_array_value_type::<$value_type>(&$column_desc);
                     let mut reader = GenericRecordReader::new($column_desc, $batch_size);
                     if let Some(threshold) = $padding_threshold {
                         reader.set_padding_threshold(threshold);
                     }
                     Ok(Box::new(ByteArrayDictionaryReader::<$key_type, $value_type>::try_new(
-                        $pages, $data_type, buffer_value_type, reader,
+                        $pages, $data_type, reader,
                     )?))
                 }
             )+
@@ -113,46 +124,32 @@ pub fn make_byte_array_dictionary_reader(
     }
 }
 
-/// Returns the string or binary type produced when decoding a byte array column.
-fn byte_array_value_type<V: OffsetSizeTrait>(column_desc: &ColumnDescPtr) -> ArrowType {
-    match (
-        V::IS_LARGE,
-        column_desc.converted_type() == ConvertedType::UTF8,
-    ) {
-        (true, true) => ArrowType::LargeUtf8,
-        (true, false) => ArrowType::LargeBinary,
-        (false, true) => ArrowType::Utf8,
-        (false, false) => ArrowType::Binary,
-    }
-}
+/// Convert a dictionary-typed array with string or binary typed values
+/// to one with string or binary view typed values.
+fn convert_values_to_view(array: ArrayRef, to_type: &ArrowType) -> Result<ArrayRef> {
+    let ArrowType::Dictionary(_, to_value_type) = to_type else {
+        return Err(general_err!(
+            "Cannot convert {} dictionary values to non-dictionary type {}",
+            array.data_type(),
+            to_type
+        ));
+    };
 
-/// Convert dictionary values without expanding the dictionary keys.
-fn convert_dictionary_values(values: &ArrayRef, to_type: &ArrowType) -> Result<ArrayRef> {
-    let new_values: ArrayRef = match (values.data_type(), to_type) {
-        (ArrowType::Binary, ArrowType::Utf8) => Arc::new(StringArray::try_from_binary(
-            values.as_binary::<i32>().clone(),
-        )?),
-        (ArrowType::LargeBinary, ArrowType::LargeUtf8) => Arc::new(
-            LargeStringArray::try_from_binary(values.as_binary::<i64>().clone())?,
-        ),
-        (ArrowType::Utf8, ArrowType::Utf8View) => {
-            Arc::new(StringViewArray::from(values.as_string::<i32>()))
-        }
-        (ArrowType::Binary, ArrowType::Utf8View) => {
-            let values = StringArray::try_from_binary(values.as_binary::<i32>().clone())?;
-            Arc::new(StringViewArray::from(&values))
-        }
-        (ArrowType::Binary, ArrowType::BinaryView) => {
-            Arc::new(BinaryViewArray::from(values.as_binary::<i32>()))
-        }
-        (from, to) => {
+    let array = array.as_any_dictionary();
+    let values = array.values();
+
+    let new_values: ArrayRef = match to_value_type.as_ref() {
+        ArrowType::Utf8View => Arc::new(StringViewArray::from(values.as_string::<i32>())),
+        ArrowType::BinaryView => Arc::new(BinaryViewArray::from(values.as_binary::<i32>())),
+        other => {
             return Err(general_err!(
-                "Cannot convert dictionary values from {from} to {to}"
+                "Cannot convert dictionary values to {}",
+                other
             ));
         }
     };
 
-    Ok(new_values)
+    Ok(array.with_values(new_values))
 }
 
 /// An [`ArrayReader`] for dictionary encoded byte arrays
@@ -168,11 +165,6 @@ struct ByteArrayDictionaryReader<K: ArrowNativeType, V: OffsetSizeTrait> {
     record_reader: GenericRecordReader<DictionaryBuffer<K, V>, DictionaryDecoder<K, V>>,
     /// Reusable scratch space for hashing byte slices when building dictionaries from plain-encoded values.
     hash_scratch: MutableBuffer,
-    /// Cached `(source_values, converted_values)` for the current dictionary page.
-    ///
-    /// `source_values` is retained for pointer-identity checks, while
-    /// `converted_values` is reused across batches backed by the same dictionary page.
-    converted_values_cache: Option<(ArrayRef, ArrayRef)>,
 }
 
 impl<K, V> ByteArrayDictionaryReader<K, V>
@@ -183,7 +175,6 @@ where
     fn try_new(
         pages: Box<dyn PageIterator>,
         data_type: ArrowType,
-        buffer_value_type: ArrowType,
         record_reader: GenericRecordReader<DictionaryBuffer<K, V>, DictionaryDecoder<K, V>>,
     ) -> Result<Self> {
         let ArrowType::Dictionary(key_type, value_type) = &data_type else {
@@ -194,10 +185,13 @@ where
         };
 
         let buffer_type = match value_type.as_ref() {
-            ArrowType::FixedSizeBinary(_) => None,
-            _ if value_type.as_ref() != &buffer_value_type => Some(ArrowType::Dictionary(
+            ArrowType::Utf8View => Some(ArrowType::Dictionary(
                 key_type.clone(),
-                Box::new(buffer_value_type),
+                Box::new(ArrowType::Utf8),
+            )),
+            ArrowType::BinaryView => Some(ArrowType::Dictionary(
+                key_type.clone(),
+                Box::new(ArrowType::Binary),
             )),
             _ => None,
         };
@@ -210,7 +204,6 @@ where
             rep_levels_buffer: None,
             record_reader,
             hash_scratch: MutableBuffer::new(0),
-            converted_values_cache: None,
         })
     }
 }
@@ -247,37 +240,13 @@ where
         let buffer = self.record_reader.consume_record_data();
         let null_buffer = self.record_reader.consume_compact_bitmap();
 
-        let ArrowType::Dictionary(_, output_value_type) = &self.data_type else {
-            unreachable!()
-        };
-        let cache_converted_values = matches!(&buffer, DictionaryBuffer::Dict { .. });
-
-        // Plain-encoded pages also decode into `buffer_type` and convert, so that
-        // `convert_dictionary_values` validates UTF-8 for unannotated BINARY columns.
         let array = match &self.buffer_type {
+            None => buffer.into_array(null_buffer, &self.data_type, &mut self.hash_scratch)?,
             Some(buffer_type) => {
                 let buffer_array =
                     buffer.into_array(null_buffer, buffer_type, &mut self.hash_scratch)?;
-                let array = buffer_array.as_any_dictionary();
-                let values = array.values();
-                let converted = match (cache_converted_values, &self.converted_values_cache) {
-                    // Reuse the conversion for another batch from the same dictionary page.
-                    (true, Some((source, converted))) if Arc::ptr_eq(source, values) => {
-                        Arc::clone(converted)
-                    }
-                    // Convert and cache values from the first batch of a dictionary page.
-                    (true, _) => {
-                        let converted = convert_dictionary_values(values, output_value_type)?;
-                        self.converted_values_cache =
-                            Some((Arc::clone(values), Arc::clone(&converted)));
-                        converted
-                    }
-                    // Convert batch-local plain-page values without caching them.
-                    (false, _) => convert_dictionary_values(values, output_value_type)?,
-                };
-                array.with_values(converted)
+                convert_values_to_view(buffer_array, &self.data_type)?
             }
-            None => buffer.into_array(null_buffer, &self.data_type, &mut self.hash_scratch)?,
         };
 
         self.record_reader.reset();
@@ -311,8 +280,6 @@ enum MaybeDictionaryDecoder {
         /// This is a maximum as the null count is not always known, e.g. value data from
         /// a v1 data page
         max_remaining_values: usize,
-        /// Validated bit width of decoded dictionary keys.
-        bit_width: u8,
     },
     Fallback(ByteArrayDecoder),
     Fixed(FixedByteArrayDecoder),
@@ -330,9 +297,7 @@ struct DictionaryDecoder<K, V> {
 
     value_type: ArrowType,
 
-    /// `Some` only for `FIXED_LEN_BYTE_ARRAY` columns, selecting fixed-width
-    /// decoding; `None` for other physical types.
-    flba_column_descr: Option<ColumnDescPtr>,
+    fixed: Option<ColumnDescPtr>,
 
     phantom: PhantomData<(K, V)>,
 }
@@ -347,15 +312,19 @@ where
     fn new(col: &ColumnDescPtr) -> Self {
         let validate_utf8 = col.converted_type() == ConvertedType::UTF8;
 
-        let value_type = byte_array_value_type::<V>(col);
+        let value_type = match (V::IS_LARGE, col.converted_type() == ConvertedType::UTF8) {
+            (true, true) => ArrowType::LargeUtf8,
+            (true, false) => ArrowType::LargeBinary,
+            (false, true) => ArrowType::Utf8,
+            (false, false) => ArrowType::Binary,
+        };
 
         Self {
             dict: None,
             decoder: None,
             validate_utf8,
             value_type,
-            flba_column_descr: (col.physical_type() == Type::FIXED_LEN_BYTE_ARRAY)
-                .then(|| col.clone()),
+            fixed: (col.physical_type() == Type::FIXED_LEN_BYTE_ARRAY).then(|| col.clone()),
             phantom: Default::default(),
         }
     }
@@ -383,9 +352,9 @@ where
 
         let len = num_values as usize;
         let mut buffer = OffsetBuffer::<V>::with_capacity(0);
-        if let Some(desc) = &self.flba_column_descr {
-            let buf = normalize_fixed_len_byte_array_payload(
-                buf,
+        if let Some(desc) = &self.fixed {
+            validate_fixed_len_byte_array_payload(
+                buf.len(),
                 len,
                 desc.type_length() as usize,
                 "dictionary page",
@@ -429,12 +398,10 @@ where
                 MaybeDictionaryDecoder::Dict {
                     decoder,
                     max_remaining_values: num_values.unwrap_or(num_levels),
-                    bit_width,
                 }
             }
-            _ if self.flba_column_descr.is_some() => {
-                let mut decoder =
-                    FixedByteArrayDecoder::new(self.flba_column_descr.as_ref().unwrap());
+            _ if self.fixed.is_some() => {
+                let mut decoder = FixedByteArrayDecoder::new(self.fixed.as_ref().unwrap());
                 decoder.set_data(encoding, data, num_levels, num_values)?;
                 MaybeDictionaryDecoder::Fixed(decoder)
             }
@@ -462,7 +429,6 @@ where
             MaybeDictionaryDecoder::Dict {
                 decoder,
                 max_remaining_values,
-                bit_width,
             } => {
                 let len = num_values.min(*max_remaining_values);
 
@@ -477,9 +443,11 @@ where
                     return Ok(0); // All data must be NULL
                 }
 
-                match out.as_keys_with_bit_width(dict, Some(*bit_width)) {
+                match out.as_keys(dict) {
                     Some(keys) => {
                         // Happy path - can just copy keys
+                        // Keys will be validated on conversion to arrow
+
                         // TODO: Push vec into decoder (#5177)
                         let start = keys.len();
                         keys.resize(start + len, K::default());
@@ -520,7 +488,6 @@ where
             MaybeDictionaryDecoder::Dict {
                 decoder,
                 max_remaining_values,
-                bit_width: _,
             } => {
                 let num_values = num_values.min(*max_remaining_values);
                 *max_remaining_values -= num_values;
@@ -623,12 +590,11 @@ mod tests {
                 .set_dict(Bytes::new(), 0, encoding, false)
                 .unwrap();
 
-            // A noncanonical payload with a mismatched prefix must be rejected.
-            // Legacy acceptance is covered separately by the compatibility tests.
-            let bad_prefix =
-                Bytes::from_static(b"\x04\0\0\0\x04\0\0\0\x03\0\0\0\xff\xff\xff\xff\x04\0\0\0abcd");
+            // The old Arrow dictionary writer emitted BYTE_ARRAY length prefixes.
+            let legacy =
+                Bytes::from_static(b"\x04\0\0\0\x04\0\0\0\x04\0\0\0\xff\xff\xff\xff\x04\0\0\0abcd");
             for (buf, count) in [
-                (bad_prefix, 3),
+                (legacy, 3),
                 (raw.slice(..11), 3),
                 (raw.clone(), 2),
                 (raw, 0),
@@ -990,22 +956,6 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Parquet error: Invalid or corrupted RLE bit width 33. Max allowed is 32"
-        );
-    }
-
-    #[test]
-    fn test_dictionary_decoder_rejects_rle_value_exceeding_bit_width() {
-        let column_desc = utf8_column();
-        let mut decoder = DictionaryDecoder::<i32, i32>::new(&column_desc);
-
-        // Bit width 1, run length 1, value 0xff.
-        let data = Bytes::from_static(&[1, 2, 0xff]);
-        let err = decoder
-            .set_data(Encoding::RLE_DICTIONARY, data, 1, Some(1))
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Parquet error: Invalid or corrupted RLE value 255 exceeds bit width 1"
         );
     }
 }

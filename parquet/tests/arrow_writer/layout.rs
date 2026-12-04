@@ -694,8 +694,8 @@ fn test_large_string() {
     // Large `Utf8` values (64 KiB each) with a 16 KiB data page limit.
     //
     // Each value already exceeds the page byte budget, so the byte-budget
-    // chunker in `ByteArrayEncoder` (the offsets-buffer scan in
-    // `count_within_budget_offsets`) cuts one value per page instead of
+    // `ByteBudgetChunker` and `count_selection_within_byte_budget` cut one
+    // value per page instead of
     // buffering the whole ~2 MiB column into a single page. This drives the
     // real `ArrowWriter` user path; the lower-level column writer is covered
     // by `test_column_writer_caps_page_size_for_large_byte_array_values`.
@@ -778,10 +778,9 @@ fn test_large_string_delta_byte_array_shared_prefix() {
 fn test_large_string_view() {
     // Same bytes and expected layout as `test_large_string`, but the input
     // is a `Utf8View` array. View arrays expose no contiguous offsets
-    // buffer, so the arrow writer bounds pages via the view-specific scan
-    // (`count_within_budget_views`, reading each value's length from the
-    // low 32 bits of its view word) rather than the offsets scan. This
-    // confirms that path caps pages identically.
+    // buffer, so `count_selection_within_byte_budget` reads each value's
+    // length from the low 32 bits of its view word. This confirms that path
+    // caps pages identically.
     let value_size = 64 * 1024;
     let strings: Vec<String> = (0..32).map(|_| "x".repeat(value_size)).collect();
     let array = Arc::new(StringViewArray::from_iter_values(
