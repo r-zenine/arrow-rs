@@ -465,7 +465,6 @@ impl RleDecoder {
     /// Bit width must be between 0 and 64 (inclusive). Note that for dictionary indices
     /// specifically, the bit width cannot exceed [`MAX_RLE_DICTIONARY_BIT_WIDTH`] (32).
     pub fn new(bit_width: u8) -> Self {
-        debug_assert!(bit_width <= 64, "Bit width must be <= 64");
         RleDecoder {
             bit_width,
             rle_left: 0,
