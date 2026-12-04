@@ -876,22 +876,9 @@ impl RleDecoder {
                 return Ok(false);
             }
             if indicator_value & 1 == 1 {
-                let group_count = indicator_value >> 1;
-                if group_count == 0 {
-                    return Err(general_err!(
-                        "parquet_data_error: bit-packed run has zero groups"
-                    ));
-                }
-                self.bit_packed_left = group_count
-                    .checked_mul(BIT_PACK_GROUP_SIZE as u64)
-                    .and_then(|value_count| u32::try_from(value_count).ok())
-                    .ok_or_else(|| {
-                        general_err!("parquet_data_error: bit-packed run length overflows u32")
-                    })?;
+                self.bit_packed_left = run_len(indicator_value)?;
             } else {
-                self.rle_left = u32::try_from(indicator_value >> 1).map_err(|_| {
-                    general_err!("parquet_data_error: RLE run length overflows u32")
-                })?;
+                self.rle_left = run_len(indicator_value)?;
                 let value_width = bit_util::ceil(self.bit_width as usize, u8::BITS as usize);
                 self.current_value = bit_reader.get_aligned::<u64>(value_width);
                 self.current_value.ok_or_else(|| {
@@ -902,6 +889,28 @@ impl RleDecoder {
         } else {
             Ok(false)
         }
+    }
+}
+
+/// Number of logical values covered by a hybrid-RLE run header. A bit-packed
+/// header stores its group count in the upper bits, each group holding
+/// [`BIT_PACK_GROUP_SIZE`] values; an RLE header stores the repeated value count.
+/// Zero-group bit-packed headers and counts that overflow `u32` are malformed.
+pub(crate) fn run_len(indicator_value: u64) -> Result<u32> {
+    if indicator_value & 1 == 1 {
+        let group_count = indicator_value >> 1;
+        if group_count == 0 {
+            return Err(general_err!(
+                "parquet_data_error: bit-packed run has zero groups"
+            ));
+        }
+        group_count
+            .checked_mul(BIT_PACK_GROUP_SIZE as u64)
+            .and_then(|value_count| u32::try_from(value_count).ok())
+            .ok_or_else(|| general_err!("parquet_data_error: bit-packed run length overflows u32"))
+    } else {
+        u32::try_from(indicator_value >> 1)
+            .map_err(|_| general_err!("parquet_data_error: RLE run length overflows u32"))
     }
 }
 

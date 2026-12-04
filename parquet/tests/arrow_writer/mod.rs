@@ -485,7 +485,7 @@ fn write_dict_columns(page_store_factory: Option<Arc<dyn PageStoreFactory>>, poo
         SerializedFileWriter::new(std::io::sink(), parquet_schema.root_schema_ptr(), props)
             .unwrap();
 
-    let mut factory = ArrowRowGroupWriterFactory::try_new(&file, schema.clone()).unwrap();
+    let mut factory = ArrowRowGroupWriterFactory::new(&file, schema.clone());
     if let Some(f) = page_store_factory {
         factory = factory.with_page_store_factory(f);
     }
@@ -621,6 +621,6 @@ fn test_dictionary_rejects_value_longer_than_u32() {
     let err = writer.write(&batch).unwrap_err().to_string();
     assert_eq!(
         err,
-        "Parquet error: Byte array value is too large to be written in dictionary: 4294967296 bytes"
+        "Parquet error: Byte array length 4294967296 exceeds the Parquet limit of 4294967295 bytes"
     );
 }

@@ -985,6 +985,7 @@ fn read_bloom_filter_header_and_length(buffer: &[u8]) -> Result<(BloomFilterHead
     let header = BloomFilterHeader::read_thrift(&mut prot)
         .map_err(|e| ParquetError::General(format!("Could not read bloom filter header: {e}")))?;
     Ok((header, buffer.len() - prot.as_slice().len()))
+}
 
 /// Number of hashes buffered before the block updates are issued.
 ///

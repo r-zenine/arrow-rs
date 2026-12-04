@@ -681,10 +681,6 @@ fn first_page_value<F: Copy>(values: &[F], spans: &[FirstPageSpan<F>], index: us
 /// retained as compact spans and sampled at exactly the same logical positions,
 /// without expanding runs. Once the preset is fixed, subsequent pages stream
 /// one vector at a time (see [`StreamingPage`]).
-#[expect(
-    private_bounds,
-    reason = "ALP capabilities are sealed; concrete types are exposed through AlpValue"
-)]
 pub struct AlpEncoder<T: DataType>
 where
     T::T: AlpFloat,
@@ -713,10 +709,6 @@ where
     }
 }
 
-#[expect(
-    private_bounds,
-    reason = "ALP capabilities are sealed; concrete types are exposed through AlpValue"
-)]
 impl<T: DataType> AlpEncoder<T>
 where
     T::T: AlpFloat,

@@ -1584,9 +1584,9 @@ mod arrow_tests {
         max_chunk_size: usize,
         expect_dictionary_page: bool,
     ) {
-        // Boolean columns never produce dictionary pages.
+        // Boolean and FixedSizeBinary never produce dictionary pages (matching C++)
         let expect_dict = match array.data_type() {
-            DataType::Boolean => false,
+            DataType::Boolean | DataType::FixedSizeBinary(_) => false,
             _ => expect_dictionary_page,
         };
         assert_eq!(

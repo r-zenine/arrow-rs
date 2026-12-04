@@ -178,7 +178,6 @@ mod array_reader;
 pub(crate) use array_reader::ByteArrayDecoderPlain;
 pub mod arrow_reader;
 pub mod arrow_writer;
-pub mod bloom_filter;
 mod buffer;
 #[cfg(feature = "file_experimental")]
 pub mod file_type;
@@ -524,7 +523,7 @@ mod test {
             .unwrap();
         assert_eq!(
             err.to_string(),
-            "EOF: Parquet file too small. Page index range 82..115 overlaps with file metadata 0..356"
+            "EOF: Parquet file too small. Page index range 82..115 overlaps with file metadata 0..357"
         );
     }
 

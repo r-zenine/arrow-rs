@@ -577,12 +577,6 @@ impl<T> ValueStatistics<T> {
             is_min_max_backwards_compatible: is_min_max_deprecated,
         }
     }
-
-    /// Returns these statistics with `min` and `max` replaced and every other field kept.
-    pub(crate) fn with_min_max(self, min: Option<T>, max: Option<T>) -> Self {
-        Self { min, max, ..self }
-    }
-
     /// Set whether the stored `min` field represents the exact
     /// minimum, or just a bound on the minimum value.
     ///

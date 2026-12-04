@@ -36,12 +36,13 @@ static KNOWN_FILES: &[&str] = &[
     "ARROW-RS-GH-6229-LEVELS.parquet",
     "ARROW-GH-45185.parquet",
     "ARROW-GH-47662.parquet",
+    "ARROW-RS-GH-11261-FLBA-DICT.parquet",
     "README.md",
     "variants",
 ];
 
 /// Returns the path to 'parquet-testing/bad_data'
-fn bad_data_dir() -> PathBuf {
+pub fn bad_data_dir() -> PathBuf {
     // points to parquet-testing/data
     let parquet_testing_data = parquet_test_data();
     PathBuf::from(parquet_testing_data)
@@ -96,6 +97,18 @@ fn test_arrow_gh_41321() {
     assert_eq!(
         err.to_string(),
         "External: Parquet argument error: Parquet error: Invalid or corrupted RLE bit width 254. Max allowed is 32"
+    );
+}
+
+#[test]
+fn test_arrow_rs_gh_11261_flba_dict() {
+    // The fixture uses legacy length-prefixed FIXED_LEN_BYTE_ARRAY dictionary
+    // payloads, which the reader rejects instead of normalizing.
+    let err = read_file("ARROW-RS-GH-11261-FLBA-DICT.parquet").unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("Length-prefixed BYTE_ARRAY payloads are not supported"),
+        "unexpected error: {message}"
     );
 }
 

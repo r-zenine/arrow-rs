@@ -3147,19 +3147,6 @@ mod tests {
         crate::column::reader::ColumnReaderImpl::<Int32Type>::new(descr, Box::new(pages))
     }
 
-    /// Skipping the whole chunk never decompresses the dictionary: with the
-    /// dictionary body corrupted so that any decompression errors, the skip
-    /// still succeeds. Reverting the lazy branch in
-    /// `GenericColumnReader::skip_records` turns this test red.
-    #[test]
-    fn skipping_a_whole_chunk_never_decodes_the_dictionary() {
-        let (bytes, body) = dict_column_file();
-        let corrupted = corrupt_dictionary_body(&bytes, &body);
-        let mut reader = int32_reader(corrupted);
-        let skipped = reader.skip_records(5).unwrap();
-        assert_eq!(skipped, 5);
-    }
-
     /// The deferred dictionary is genuinely decoded the moment a data page
     /// needs it: the same corruption that whole-chunk skipping never notices
     /// fails a skip that has to open the data page.

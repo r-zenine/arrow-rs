@@ -748,7 +748,7 @@ mod tests {
         let err = decoder.read(&mut decoded, 8).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Parquet error: Invalid or corrupted RLE run length 18446744073709551615. Max allowed is 2147483647"
+            "Parquet error: parquet_data_error: bit-packed run length overflows u32"
         );
     }
 }
