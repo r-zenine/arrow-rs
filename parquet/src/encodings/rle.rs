@@ -680,8 +680,7 @@ impl RleDecoder {
 
             if self.bit_packed_left > 0 {
                 if self.bit_width == 0 {
-                    let run_length =
-                        (max_values - values_read).min(self.bit_packed_left as usize);
+                    let run_length = (max_values - values_read).min(self.bit_packed_left as usize);
                     accumulate_run(runs, initial_runs, 0, run_length);
                     self.bit_packed_left -= run_length as u32;
                     values_read += run_length;
@@ -698,10 +697,8 @@ impl RleDecoder {
                     .bit_reader
                     .as_mut()
                     .ok_or_else(|| general_err!("bit_reader should be set"))?;
-                let decoded = bit_reader.get_batch::<u64>(
-                    &mut bit_packed_values[..requested],
-                    self.bit_width as usize,
-                );
+                let decoded = bit_reader
+                    .get_batch::<u64>(&mut bit_packed_values[..requested], self.bit_width as usize);
                 if decoded == 0 {
                     self.bit_packed_left = 0;
                     continue;
@@ -1041,9 +1038,7 @@ mod tests {
             let mut decoder = RleDecoder::new(2);
             decoder.set_data(Bytes::from(encoded)).unwrap();
             let mut runs = Vec::new();
-            let decoded = decoder
-                .read_runs_into(logical_length, &mut runs)
-                .unwrap();
+            let decoded = decoder.read_runs_into(logical_length, &mut runs).unwrap();
 
             assert_eq!(decoded, logical_length);
             assert_eq!(runs, vec![(3, logical_length)]);
@@ -1123,9 +1118,7 @@ mod tests {
             bit_packed.put(value);
         }
         let mut decoder = RleDecoder::new(3);
-        decoder
-            .set_data(Bytes::from(bit_packed.consume()))
-            .unwrap();
+        decoder.set_data(Bytes::from(bit_packed.consume())).unwrap();
         let mut initial_runs = Vec::new();
         assert_eq!(decoder.read_runs_into(3, &mut initial_runs).unwrap(), 3);
         assert_eq!(decoder.bit_packed_left, 5);
@@ -1136,9 +1129,7 @@ mod tests {
         decoder.set_data(Bytes::from(rle.consume())).unwrap();
         let mut replacement_runs = Vec::new();
 
-        let decoded = decoder
-            .read_runs_into(18, &mut replacement_runs)
-            .unwrap();
+        let decoded = decoder.read_runs_into(18, &mut replacement_runs).unwrap();
 
         assert_eq!(decoded, 18);
         assert_eq!(replacement_runs, vec![(5, 9), (6, 9)]);
@@ -1228,9 +1219,7 @@ mod tests {
     #[test]
     fn test_finish_page_rejects_extra_bit_packed_group() {
         let mut decoder = RleDecoder::new(1);
-        decoder
-            .set_data(Bytes::from_static(&[5, 0, 0]))
-            .unwrap();
+        decoder.set_data(Bytes::from_static(&[5, 0, 0])).unwrap();
         let mut runs = Vec::new();
 
         assert_eq!(decoder.read_runs_into(8, &mut runs).unwrap(), 8);
@@ -1253,17 +1242,13 @@ mod tests {
     fn test_finish_page_accepts_zero_width_padding_without_materializing() {
         const DECLARED_VALUES: u64 = 1_000_000;
         const LOGICAL_VALUES: usize = DECLARED_VALUES as usize - 5;
-        let header = encode_run_header(
-            (DECLARED_VALUES / BIT_PACK_GROUP_SIZE as u64) << 1 | 1,
-        );
+        let header = encode_run_header((DECLARED_VALUES / BIT_PACK_GROUP_SIZE as u64) << 1 | 1);
         let mut decoder = RleDecoder::new(0);
         decoder.set_data(Bytes::from(header)).unwrap();
         let mut runs = Vec::new();
 
         assert_eq!(
-            decoder
-                .read_runs_into(LOGICAL_VALUES, &mut runs)
-                .unwrap(),
+            decoder.read_runs_into(LOGICAL_VALUES, &mut runs).unwrap(),
             LOGICAL_VALUES
         );
         assert!(decoder.finish_page().is_ok());
